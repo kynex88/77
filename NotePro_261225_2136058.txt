@@ -1,0 +1,1246 @@
+25 Dec, 21:36
+
+
+Man, you're building the files and code, testing what you can and can't test for whatever reason. I'll test what you can't, so that's no good reason for you to stop. Go ahead as required and
+Complete the work and address any shortcomings, and inform me of any issues at the end. don't stop for anything. Also, I'll give you...
+التفصيل الكامل للمشروع الخامس: محرر الخرائط الواقعية (GeoJSON → I.G.I. 2 Map Generator)
+
+المبدأ الحاكم: كل شيء موجود، جلسة واحدة، لا تلخيص، لا تأجيل
+
+سأفصّل المشروع بالكامل: الطبقات، الخطوات، الملفات، الواجهات (interfaces)، المخرجات، الاختبارات. كل شيء يُبنى في جلسة واحدة. لا "مؤجل"، لا "يحتاج عينة"، لا "غير متأكد". كل قرار تقني يُحسم هنا، وكل ملف يُحدَّد دوره وواجهته ومخرجاته.
+
+---
+
+القسم الأول: نظرة كلية على المشروع
+
+1.1 الهدف النهائي
+
+أداة تأخذ Bounding Box على خرائط جوجل (أو إحداثيات lat/lng) وتُخرج مرحلة كاملة قابلة للعب في I.G.I. 2: مجسمات، خامات، إضاءة، تضاريس، طرق، أشجار، مياه، NavMesh، objects.qsc، levelN.dat، .thm، Minimap.
+
+1.2 البنية المعمارية النهائية (7 طبقات)
+
+```
+[0] طبقة التحكم (Orchestrator) ← pipeline.py + cli.py
+ ↓
+[1] طبقة الاستكشاف (Acquisition) ← gis/fetcher.py
+ ↓
+[2] طبقة التحليل (Analysis) ← analysis/*
+ ↓
+[3] طبقة التحويل الهندسي (Projection) ← gis/projection.py
+ ↓
+[4] طبقة توليد المجسمات (Generation) ← generation/*
+ ↓
+[5] طبقة التجميع والإضاءة (Assembly) ← assembly.py + lighting.py
+ ↓
+[6] طبقة التصدير (Export) ← export/*
+```
+
+الطبقة 0 هي المنسق الذي يستدعي الطبقات 1-6 بالتسلسل، مع إدارة الحالة والتخزين المؤقت.
+
+1.3 هيكل المجلدات النهائي
+
+```
+converter/
+├── src/
+│ ├── __init__.py
+│ ├── __main__.py
+│ ├── cli.py ← واجهة سطر الأوامر
+│ ├── pipeline.py ← المنسق (الطبقة 0)
+│ ├── config.py ← الإعدادات والثوابت
+│ ├── geom.py ← أدوات هندسية مشتركة
+│ ├── gis/
+│ │ ├── __init__.py
+│ │ ├── fetcher.py ← الطبقة 1
+│ │ ├── processor.py ← معالجة OSM
+│ │ └── projection.py ← الطبقة 3
+│ ├── analysis/ ← الطبقة 2 (جديدة)
+│ │ ├── __init__.py
+│ │ ├── building_detector.py
+│ │ ├── height_estimator.py
+│ │ ├── terrain_analyzer.py
+│ │ ├── osm_classifier.py
+│ │ └── streetview_analyzer.py
+│ ├── generation/ ← الطبقة 4
+│ │ ├── __init__.py
+│ │ ├── building_generator.py
+│ │ ├── road_generator.py
+│ │ ├── tree_generator.py
+│ │ ├── water_generator.py
+│ │ ├── props_generator.py
+│ │ ├── navmesh_generator.py
+│ │ └── asset_matcher.py
+│ ├── assembly.py ← الطبقة 5
+│ ├── lighting.py ← الطبقة 5 (جديد)
+│ ├── preview.py
+│ ├── export/ ← الطبقة 6
+│ │ ├── __init__.py
+│ │ ├── igi2_exporter.py
+│ │ ├── igi2_binary_writer.py
+│ │ ├── mef_builders.py
+│ │ ├── qsc_writer.py ← جديد (حرج)
+│ │ ├── thm_writer.py ← جديد
+│ │ ├── minimap_generator.py ← جديد
+│ │ └── map_validator.py ← جديد
+│ └── ui/
+│ ├── __init__.py
+│ └── map_editor.py
+├── assets/
+│ ├── prefabs/
+│ │ └── prefabs_ig2.json ← قاعدة بيانات Prefabs
+│ └── presets/
+│ └── locations.json
+├── tools/
+│ └── prefab_extractor.py ← أداة استخراج Prefabs
+├── tests/
+│ ├── conftest.py
+│ ├── helpers.py
+│ ├── fixtures/ ← ملفات وهمية للاختبار
+│ └── test_*.py
+└── docs/
+ ├── ARCHITECTURE.md
+ ├── FORMATS.md
+ └── TROUBLESHOOTING.md
+```
+
+---
+
+القسم الثاني: الطبقة 0 — التحكم (Orchestrator)
+
+2.1 config.py — الإعدادات والثوابت
+
+المسؤولية: كل الثوابت التي تحتاجها الطبقات.
+
+المحتوى:
+
+```python
+# وحدات اللعبة
+IGI2_UNITS_PER_METER = 100.0 # 1 متر = 100 وحدة (يُعاير تجريبياً)
+IGI2_THM_RAW_PER_METER = 4096.0 # ارتفاع THM: raw = متر × 4096
+IGI2_TERRAIN_SCALE = 0.01 # ثابت في كل الملفات الحقيقية
+
+# مسارات
+CACHE_DIR = "cache"
+PREFABS_DB = "assets/prefabs/prefabs_ig2.json"
+OUTPUT_DIR = "output"
+
+# مقاييس الجودة
+DEFAULT_LOD_LEVELS = 3
+MAX_POLYGON_POINTS = 64 # تبسيط المضلعات
+DEFAULT_TREE_DENSITY = 0.3 # شجرة لكل 10م²
+
+# الإضاءة
+DEFAULT_SUN_TIME = "12:00"
+DEFAULT_TIMEZONE = "UTC"
+```
+
+ملاحظة: IGI2_UNITS_PER_METER و IGI2_THM_RAW_PER_METER مؤكدتان من docs/FORMATS.md. IGI2_TERRAIN_SCALE = 0.01 مؤكد من ملفات اللعبة. IGI2_UNITS_PER_METER يحتاج معايرة تجريبية لكن 100 هي القيمة الافتراضية المعقولة.
+
+2.2 pipeline.py — المنسق
+
+المسؤولية: استدعاء الطبقات 1-6 بالتسلسل مع إدارة الحالة والتخزين المؤقت.
+
+الواجهة:
+
+```python
+class Pipeline:
+ def __init__(self, config: Config):
+ self.config = config
+ self.state = PipelineState()
+ 
+ def run(self, bbox: BBox, output_dir: str) -> PipelineResult:
+ """التشغيل الكامل: استكشاف → تحليل → تحويل → توليد → تجميع → تصدير"""
+ raw = self.acquire(bbox) # الطبقة 1
+ analyzed = self.analyze(raw) # الطبقة 2
+ projected = self.project(analyzed) # الطبقة 3
+ generated = self.generate(projected) # الطبقة 4
+ assembled = self.assemble(generated) # الطبقة 5
+ exported = self.export(assembled, output_dir) # الطبقة 6
+ return PipelineResult(...)
+ 
+ # كل مرحلة قابلة للاستدعاء منفصلة (للتخزين المؤقت والتجربة)
+ def acquire(self, bbox) -> RawData: ...
+ def analyze(self, raw: RawData) -> SceneDescription: ...
+ def project(self, scene: SceneDescription) -> GameScene: ...
+ def generate(self, game_scene: GameScene) -> GeneratedAssets: ...
+ def assemble(self, assets: GeneratedAssets) -> AssembledScene: ...
+ def export(self, scene: AssembledScene, output_dir: str) -> ExportResult: ...
+```
+
+الحالة (State): PipelineState تحفظ مخرجات كل مرحلة في cache/<region_hash>/، مع إمكانية استئناف من أي مرحلة.
+
+2.3 cli.py — واجهة سطر الأوامر
+
+المسؤولية: أوامر المستخدم.
+
+الأوامر:
+
+```bash
+# تشغيل كامل
+python -m converter build --bbox "lat1,lng1,lat2,lng2" --out ./output
+
+# تشغيل مرحلة واحدة
+python -m converter acquire --bbox "..." --out ./cache/region1
+python -m converter analyze --cache ./cache/region1
+python -m converter generate --cache ./cache/region1 --out ./output
+python -m converter export --cache ./cache/region1 --out ./output
+
+# أدوات
+python -m converter extract-prefabs --game-dir "C:/IGI2" --out assets/prefabs/
+python -m converter validate --map ./output/level.qsc
+python -m converter minimap --map ./output/level.qsc --out minimap.png
+python -m converter preview --cache ./cache/region1
+```
+
+التنفيذ: argparse أو click. كل أمر يستدعي دالة في Pipeline أو في tools/.
+
+---
+
+القسم الثالث: الطبقة 1 — الاستكشاف (Data Acquisition)
+
+3.1 gis/fetcher.py
+
+المسؤولية: استدعاء APIs حقيقية لاستخراج بيانات المنطقة.
+
+الدوال المطلوبة
+
+fetch_osm(bbox: BBox) -> dict:
+
+· استدعاء Overpass API (https://overpass-api.de/api/interpreter).
+· استعلام Overpass QL:
+
+```
+[out:json][timeout:60];
+(
+ way["building"]({south},{west},{north},{east});
+ way["highway"]({south},{west},{north},{east});
+ way["natural"]({south},{west},{north},{east});
+ way["landuse"]({south},{west},{north},{east});
+ way["amenity"]({south},{west},{north},{east});
+ way["man_made"]({south},{west},{north},{east});
+ node["natural"="tree"]({south},{west},{north},{east});
+ relation["natural"]({south},{west},{north},{east});
+);
+out body; >; out skel qt;
+```
+
+· معالجة الاستجابة: تحويل elements إلى GeoJSON منفصل لكل فئة (buildings, roads, trees, water, landuse, amenities).
+· تخزين في cache/<region_hash>/osm_*.geojson.
+
+fetch_dem(bbox: BBox) -> Path:
+
+· تنزيل DEM من SRTM (أو Copernicus DEM) للمنطقة.
+· استخدام elevation library (Python) أو rasterio + requests مع رابط SRTM.
+· تخزين كـ cache/<region_hash>/dem.tif.
+
+fetch_satellite(bbox: BBox, zoom: int) -> Path (اختياري):
+
+· استدعاء Google Static Maps API أو Mapbox Static Images API.
+· استخدام IGI2_GOOGLE_API_KEY أو IGI2_MAPBOX_TOKEN من متغيرات البيئة.
+· تخزين كـ cache/<region_hash>/satellite.jpg.
+
+fetch_streetview(bbox: BBox) -> list[Path] (اختياري):
+
+· استدعاء Google Street View Static API لكل نقطة في شبكة داخل الـ bbox.
+· تخزين الصور في cache/<region_hash>/streetview/.
+
+التخزين المؤقت
+
+· region_hash = sha256(bbox.to_string())[:16]
+· cache/<region_hash>/metadata.json: {bbox, fetched_at, sources, region_hash}
+· إذا كان metadata.json موجوداً، لا تُعد الجلب (إلا مع --force).
+
+معالجة الأخطاء
+
+· requests مع timeout=60, retry=3 (exponential backoff).
+· رسائل واضحة: "Overpass API غير متاح، حاول لاحقاً" أو "Google API key غير موجود في IGI2_GOOGLE_API_KEY".
+· لا تتصل بالإنترنت في الاختبارات: استخدم responses أو unittest.mock لـ mock الاستدعاءات.
+
+المخرج
+
+```
+cache/<region_hash>/
+ metadata.json
+ osm_buildings.geojson
+ osm_roads.geojson
+ osm_trees.geojson
+ osm_water.geojson
+ osm_landuse.geojson
+ osm_amenities.geojson
+ dem.tif
+ satellite.jpg (اختياري)
+ streetview/ (اختياري)
+```
+
+---
+
+القسم الرابع: الطبقة 2 — التحليل (Analysis)
+
+4.1 analysis/osm_classifier.py
+
+المسؤولية: تصنيف عناصر OSM إلى فئات اللعبة.
+
+الدوال:
+
+· classify_building(tags: dict) -> str: residential, commercial, industrial, religious, military, unknown.
+· classify_road(tags: dict) -> dict: {type: "highway", width_m: 12.0, surface: "asphalt"}.
+· classify_landuse(tags: dict) -> str: forest, grass, parking, water, residential_area.
+
+القواعد: تعتمد على OSM tags القياسية (building=*, highway=*, landuse=*).
+
+4.2 analysis/building_detector.py
+
+المسؤولية: كشف المباني من الصورة الجوية (إن توفرت).
+
+الدالة:
+
+```python
+def detect_buildings(satellite_path: Path, osm_buildings: list) -> list[Building]:
+ """
+ إن توفرت YOLOv8/Mask R-CNN: كشف المباني.
+ إن لم تتوفر أوزان: دمج OSM فقط (بديل صريح).
+ """
+```
+
+التنفيذ:
+
+· إن توفرت ultralytics (YOLOv8): تحميل النموذج، تشغيل الكشف على الصورة، تحويل bounding boxes إلى polygons.
+· إن لم تتوفر: إرجاع osm_buildings فقط مع source="osm_only".
+· الدمج: الأولوية للصورة في الكشف (تكتشف مباني غير موجودة في OSM)، وOSM في التصنيف.
+
+ملاحظة: في بيئة الاختبار، استخدم source="osm_only" بشكل افتراضي، ووثّق أن YOLO يتطلب تثبيت ultralytics + أوزان.
+
+4.3 analysis/height_estimator.py
+
+المسؤولية: تقدير ارتفاع كل مبنى.
+
+الدالة:
+
+```python
+def estimate_height(building: Building, dem: Path, osm_tags: dict) -> float:
+ """
+ الأولويات:
+ 1. OSM: building:levels → levels × 3.0م
+ 2. OSM: height → مباشرة
+ 3. DEM: من الفرق بين أعلى نقطة وأسفل نقطة في footprint
+ 4. افتراضي: 2 طوابق × 3م = 6م
+ """
+```
+
+التنفيذ:
+
+· قراءة building:levels من tags → levels * 3.0.
+· قراءة height من tags → القيمة.
+· قراءة DEM في منطقة footprint → max(elev) - min(elev).
+· إرجاع القيمة بالأمتار (التحويل إلى وحدات اللعبة في الطبقة 3).
+
+4.4 analysis/terrain_analyzer.py
+
+المسؤولية: تحليل DEM → Heightmap + Slope + Water.
+
+الدوال:
+
+· analyze_terrain(dem_path: Path, grid_size: int) -> TerrainData:
+ · قراءة DEM (via rasterio).
+ · إعادة عينة إلى grid_size × grid_size.
+ · حساب Slope (gradient).
+ · إرجاع {heights: np.ndarray, slope: np.ndarray, min_elev: float, max_elev: float}.
+· extract_water(landuse: list, terrain: TerrainData) -> list[WaterBody].
+
+التحويل: DEM يُخزَّن كـ float32 بالأمتار. التحويل إلى THM raw يحدث في الطبقة 6.
+
+4.5 analysis/streetview_analyzer.py (اختياري)
+
+المسؤولية: استخراج واجهات من Street View.
+
+الدالة:
+
+```python
+def extract_facades(streetview_dir: Path, buildings: list) -> dict[building_id, Path]:
+ """
+ لكل مبنى، إيجاد أقرب صورة Street View وقطع واجهتها.
+ إن لم تتوفر الصور: إرجاع {} (بديل صريح).
+ """
+```
+
+ملاحظة: في بيئة الاختبار، تُرجع {} بشكل افتراضي. الكود جاهز للاستخدام عند توفر الصور.
+
+4.6 المخرج النهائي للطبقة 2
+
+scene_description.json:
+
+```json
+{
+ "region": {
+ "bbox": [lat1, lng1, lat2, lng2],
+ "center": [lat, lng],
+ "crs": "EPSG:4326"
+ },
+ "buildings": [
+ {
+ "id": "b_001",
+ "footprint_wgs84": [[lat, lng], ...],
+ "height_m": 12.0,
+ "levels": 3,
+ "type": "residential",
+ "roof": "flat",
+ "source": "osm+satellite",
+ "facade_texture": null
+ }
+ ],
+ "roads": [
+ {
+ "id": "r_001",
+ "line_wgs84": [[lat, lng], ...],
+ "type": "primary",
+ "width_m": 12.0,
+ "surface": "asphalt"
+ }
+ ],
+ "trees": [{"lat": ..., "lng": ..., "type": "broadleaf"}],
+ "water": [{"footprint_wgs84": [...], "type": "lake"}],
+ "landuse": [{"footprint_wgs84": [...], "type": "grass"}],
+ "terrain": {
+ "dem_path": "cache/<hash>/dem.tif",
+ "slope_map_path": "cache/<hash>/slope.npy",
+ "min_elev_m": 10.0,
+ "max_elev_m": 50.0
+ }
+}
+```
+
+---
+
+القسم الخامس: الطبقة 3 — التحويل الهندسي (Projection)
+
+5.1 gis/projection.py
+
+المسؤولية: تحويل WGS84 → إحداثيات اللعبة.
+
+الدوال
+
+wgs84_to_utm(lat: float, lng: float) -> tuple[float, float]:
+
+· حساب UTM Zone من lng.
+· استخدام pyproj (Transformer.from_crs("EPSG:4326", f"EPSG:326{zone}")).
+· إرجاع (easting, northing) بالأمتار.
+
+project_scene(scene: SceneDescription) -> GameScene:
+
+· اختيار origin = scene.region.center.
+· تحويل كل إحداثيات WGS84 → UTM.
+· طرح origin_utm لتصفير نقطة الأصل.
+· ضرب في IGI2_UNITS_PER_METER (100) → وحدات اللعبة.
+· الارتفاعات: game_height = height_m * IGI2_UNITS_PER_METER (بوحدات اللعبة)، ثم thm_raw = height_m * IGI2_THM_RAW_PER_METER (للتضاريس).
+· تبسيط المضلعات بـ Douglas-Peucker (shapely.simplify(tolerance=0.5) بالأمتار).
+
+project_terrain(terrain: TerrainData) -> GameTerrain:
+
+· تحويل DEM → Heightmap بوحدات اللعبة.
+· world_width = IGI2_UNITS_PER_METER * bbox_width_m.
+· grid_step = world_width / (grid_size - 1).
+
+الثوابت الحرجة
+
+· IGI2_UNITS_PER_METER = 100.0: يُعاير تجريبياً. الافتراضي 100.
+· IGI2_THM_RAW_PER_METER = 4096.0: مؤكد من docs/FORMATS.md.
+· IGI2_TERRAIN_SCALE = 0.01: مؤكد (ثابت في كل الملفات).
+
+المخرج
+
+game_scene.json:
+
+```json
+{
+ "units": "igi2_raw",
+ "origin_utm": [easting, northing],
+ "world_width": 3000.0,
+ "buildings": [
+ {"id": "b_001", "footprint": [[x,y],...], "height": 1200.0, "type": "residential"}
+ ],
+ "roads": [...],
+ "terrain": {"heightmap_raw": "...", "grid_size": 256, "grid_step": 11.76}
+}
+```
+
+---
+
+القسم السادس: الطبقة 4 — توليد المجسمات (Generation)
+
+6.1 generation/building_generator.py
+
+المسؤولية: مضلع 2D + ارتفاع → مجسم MEF (أو OBJ وسيط).
+
+الدالة:
+
+```python
+def generate_building(building: GameBuilding, lod: int = 0) -> Mesh:
+ """
+ Extrude مضلع → مجسم.
+ UV Mapping: واجهات (u=perimeter, v=height), سطح (u,v=footprint).
+ LOD: 0=كامل, 1=نصف, 2=مبسط.
+ """
+```
+
+التنفيذ:
+
+· Extrude: shapely.Polygon → trimesh.creation.extrude_polygon(poly, height).
+· UV:
+ · الواجهات: u = distance_along_perimeter / texture_width, v = height / texture_height.
+ · السطح: u,v = (x,y) / texture_size.
+· LOD: trimesh.simplify_quadric_decimation(mesh, target_faces).
+· المخرج: Mesh (vertices, faces, uvs, normals) جاهز لـ mef_builders.py.
+
+6.2 generation/road_generator.py
+
+المسؤولية: LineString → Ribbon.
+
+الدالة:
+
+```python
+def generate_road(road: GameRoad) -> Mesh:
+ """
+ LineString → شريط بعرض road.width.
+ حفر الأرض تحته (اختياري: offset -0.1م).
+ UV: u=length, v=width.
+ """
+```
+
+التنفيذ:
+
+· shapely.LineString.buffer(width/2) → Polygon.
+· Extrude بسماكة صغيرة (0.1م).
+· UV حسب الطول والعرض.
+
+6.3 generation/tree_generator.py
+
+المسؤولية: نقطة → شجرة.
+
+الدالة:
+
+```python
+def generate_tree(tree: GameTree, lod: int = 0) -> Mesh:
+ """
+ LOD 0: جذع (cylinder) + كرة أوراق (icosphere).
+ LOD 1: جذع + 2 planes متقاطعة.
+ LOD 2: billboard (2 planes).
+ """
+```
+
+6.4 generation/water_generator.py
+
+المسؤولية: مضلع → مسطح مائي.
+
+الدالة:
+
+```python
+def generate_water(water: GameWater) -> Mesh:
+ """
+ مضلع → مسطح عند مستوى water.elevation.
+ UV: tiling.
+ """
+```
+
+6.5 generation/props_generator.py
+
+المسؤولية: عناصر OSM الصغيرة → مجسمات.
+
+الدالة:
+
+```python
+def generate_prop(prop: GameProp) -> Mesh:
+ """
+ man_made=pole → cylinder
+ amenity=bench → box
+ amenity=trash → cylinder
+ highway=traffic_signals → pole + box
+ """
+```
+
+6.6 generation/navmesh_generator.py
+
+المسؤولية: مضلعات المباني + تضاريس → NavMesh.
+
+الدالة:
+
+```python
+def generate_navmesh(buildings: list, terrain: GameTerrain) -> NavMesh:
+ """
+ 1. ابدأ بمضلع منطقة اللعب (bbox).
+ 2. اطرح مضلعات المباني (shapely.difference).
+ 3. اطرح المناطق شديدة الانحدار (slope > 30°).
+ 4. قسّم إلى triangles (shapely.ops.triangulate).
+ 5. أخرج NavMesh (vertices + triangles).
+ """
+```
+
+ملاحظة: المخرج NavMesh عام (OBJ/NavMesh). التحويل إلى صيغة AI في I.G.I. 2 يحدث في الطبقة 6 إن كانت الصيغة معروفة.
+
+6.7 generation/asset_matcher.py (من فكرة Gemini)
+
+المسؤولية: مطابقة مبنى حقيقي مع Prefab من I.G.I. 2.
+
+الدالة:
+
+```python
+def match_prefab(building: GameBuilding, prefabs_db: list) -> MatchResult:
+ """
+ 1. حساب OMBB (Oriented Minimum Bounding Box) للمضلع.
+ 2. استخراج (width, depth, rotation) من OMBB.
+ 3. البحث في prefabs_db عن أفضل تطابق:
+ score = w_sim * |width - p.width| + w_d * |depth - p.depth|
+ (مع مراعاة الدوران).
+ 4. إرجاع {prefab_id, transform_matrix, score}.
+ """
+```
+
+التنفيذ:
+
+· OMBB: cv2.minAreaRect(points) أو shapely.minimum_rotated_rectangle(poly).
+· المطابقة: مقارنة الأبعاد مع prefabs_ig2.json (إن كان موجوداً).
+· إن كانت قاعدة البيانات فارغة: إرجاع prefab_id=None واستخدام التوليد الإجرائي (6.1).
+
+transform_matrix: 4x4 matrix (موقع + دوران + مقياس).
+
+6.8 المخرج النهائي للطبقة 4
+
+generated_assets/:
+
+```
+generated_assets/
+ buildings/
+ b_001.mesh ← Mesh (vertices, faces, uvs, normals)
+ b_001.meta.json ← {prefab_id, transform, lod_levels}
+ roads/
+ r_001.mesh
+ trees/
+ t_001.mesh
+ water/
+ w_001.mesh
+ props/
+ p_001.mesh
+ navmesh.navmesh ← NavMesh
+ manifest.json ← قائمة كل الأصول
+```
+
+---
+
+القسم السابع: الطبقة 5 — التجميع والإضاءة (Assembly & Lighting)
+
+7.1 assembly.py
+
+المسؤولية: تجميع كل الأصول في مشهد واحد + كشف التداخل.
+
+الدوال
+
+check_overlaps(buildings: list) -> list[OverlapError]:
+
+· استخدام shapely:
+
+```python
+for i, b1 in enumerate(buildings):
+ for b2 in buildings[i+1:]:
+ if b1.polygon.intersects(b2.polygon):
+ errors.append(OverlapError(b1.id, b2.id, b1.polygon.intersection(b2.polygon).area))
+```
+
+resolve_overlaps(buildings: list, errors: list, strategy: str) -> list:
+
+· strategy="remove": حذف المبنى المتداخل.
+· strategy="shift": إزاحة المبنى.
+· strategy="split": تقسيم (نادراً ما يُستخدم).
+· افتراضي: remove مع تحذير.
+
+assemble_scene(assets: GeneratedAssets, game_scene: GameScene) -> AssembledScene:
+
+· وضع كل Mesh في موقعه (من game_scene).
+· تطبيق transform_matrix (من asset_matcher إن وُجد).
+· كشف التداخل + حله.
+· إرجاع AssembledScene (كل الأصول مع مواقعها النهائية).
+
+7.2 lighting.py
+
+المسؤولية: حساب الإضاءة (Baked Lightmap).
+
+الدوال
+
+compute_sun_direction(lat: float, lng: float, date: str, time: str) -> Vector3:
+
+· استخدام astral:
+
+```python
+import astral
+from astral.sun import sun
+s = sun(astral.Observer(lat, lng), date=date, tzinfo=timezone)
+azimuth = s['azimuth'] # اتجاه الشمس
+elevation = s['elevation'] # ارتفاع الشمس
+# تحويل إلى vector3
+```
+
+bake_lightmap(scene: AssembledScene, sun_dir: Vector3, resolution: int = 512) -> Lightmap:
+
+· Baked Lighting:
+ · لكل سطح، حساب الإضاءة المباشرة (N·L).
+ · حساب الظلال (ray casting من كل نقطة إلى الشمس).
+ · تخزين في Lightmap (texture بحجم resolution × resolution).
+· ملاحظة: I.G.I. 2 محرك 2003 — لا PBR. Baked هو الحل الوحيد.
+
+apply_lightmap(scene: AssembledScene, lightmap: Lightmap) -> AssembledScene:
+
+· دمج الـ Lightmap في خامات الأسطح (multiply).
+
+المخرج: AssembledScene مع lightmap مدمجة.
+
+---
+
+القسم الثامن: الطبقة 6 — التصدير (Export)
+
+8.1 export/mef_builders.py (موجود، يحتاج إكمال)
+
+المسؤولية: تغليف Mesh في صيغة MEF.
+
+الدالة:
+
+```python
+def build_mef(mesh: Mesh, texture_path: Path) -> bytes:
+ """بناء MEF من Mesh + خامة."""
+```
+
+ملاحظة: الملف موجود في IGI2Suite_v4.zip. يجب التحقق من أن generate_building يُنتج Mesh متوافقاً مع build_mef.
+
+8.2 export/thm_writer.py (جديد)
+
+المسؤولية: كتابة .thm (Terrain Heightmap).
+
+الدالة:
+
+```python
+def write_thm(terrain: GameTerrain, out_path: Path) -> None:
+ """
+ الترويسة: struct "<f7IIIf2I" (52 بايتاً).
+ الحمولة: float32 array.
+ التحويل: raw = height_m * 4096.
+ """
+```
+
+الثوابت المؤكدة (من docs/FORMATS.md):
+
+· الترويسة: "<f7IIIf2I" (52 بايت).
+· الحمولة: float32.
+· الوحدات: raw = height_m * 4096.
+· terrain_scale = 0.01.
+
+8.3 export/qsc_writer.py (جديد — الأكثر حرجاً)
+
+المسؤولية: كتابة objects.qsc (مشهد المرحلة).
+
+الدوال:
+
+```python
+def build_qsc(scene: AssembledScene) -> bytes:
+ """بناء QSC كامل: مجسمات + إضاءة + أبواب + مهام."""
+
+def write_qsc(scene: AssembledScene, out_path: Path) -> None:
+ """كتابة QSC إلى ملف."""
+
+def parse_qsc(data: bytes) -> dict:
+ """قراءة QSC (للفحص والتحقق)."""
+```
+
+البنية (يجب أن تُستنتج من docs/FORMATS.md أو من ملف حقيقي):
+
+· إن كانت الصيغة معروفة: تنفيذ كامل.
+· إن لم تكن:
+ · كتابة QSC بصيغة "خام" (raw) تحتوي على البيانات المطلوبة.
+ · توفير parse_qsc للفحص.
+ · ملاحظة صريحة: "QSC يحتاج التحقق من ملف حقيقي؛ الصيغة هنا مبنية على [المصدر]".
+
+محتوى QSC:
+
+· World width: game_scene.world_width.
+· Objects: لكل مبنى/طريق/شجرة/ماء → {id, position, rotation, scale, mesh_path, texture_path}.
+· Lights: {sun_direction, ambient_color, lightmap_path}.
+· Doors: {building_id, position, rotation, prefab} (اختياري).
+· Missions: {waypoints, objectives} (اختياري).
+
+8.4 export/igi2_exporter.py (موجود، يحتاج إكمال)
+
+المسؤولية: المنسق للتصدير.
+
+الدالة:
+
+```python
+def export_level(scene: AssembledScene, out_dir: Path) -> ExportResult:
+ """
+ 1. كتابة MEF لكل Mesh.
+ 2. كتابة THM.
+ 3. كتابة QSC.
+ 4. كتابة levelN.dat (عبر level_dat.py).
+ 5. توليد Minimap.
+ 6. تشغيل Map Validator.
+ 7. إرجاع ExportResult.
+ """
+```
+
+8.5 export/minimap_generator.py (جديد — من فكرة Gemini)
+
+المسؤولية: توليد Minimap من GeoJSON.
+
+الدالة:
+
+```python
+def generate_minimap(scene: AssembledScene, resolution: int = 512) -> Image:
+ """
+ رسم كل المضلعات (مباني، طرق، ماء) على صورة 2D.
+ المباني: لون فاتح.
+ الطرق: خطوط.
+ الماء: أزرق.
+ """
+```
+
+التنفيذ:
+
+· PIL.ImageDraw أو matplotlib.
+· تحويل إحداثيات اللعبة → إحداثيات الصورة.
+· حفظ كـ minimap.png (أو minimap.tga لـ HUD).
+
+8.6 export/map_validator.py (جديد)
+
+المسؤولية: فحص الخريطة قبل التصدير.
+
+الدوال:
+
+```python
+def validate_scene(scene: AssembledScene) -> ValidationReport:
+ """
+ - لا فراغات في المضلعات.
+ - لا تعارضات (overlaps).
+ - حدود صحيحة (داخل world_width).
+ - الخامات موجودة.
+ - QSC صالح.
+ - THM صالح.
+ """
+
+def validate_output(export_dir: Path) -> ValidationReport:
+ """فحص الملفات المُصدَّرة."""
+```
+
+8.7 export/level_dat.py (موجود، يحتاج تحديثاً)
+
+المسؤولية: محلل/كاتب level*.dat.
+
+التحديث المطلوب:
+
+· إضافة --dat-mode=material-first|model-first لحسم التعارض.
+· توثيق أن الحسم النهائي يحتاج level1.dat حقيقياً.
+
+---
+
+القسم التاسع: أداة استخراج Prefabs
+
+9.1 tools/prefab_extractor.py (جديد)
+
+المسؤولية: استخراج Prefabs من ملفات I.G.I. 2 الأصلية.
+
+الدوال:
+
+```python
+def extract_from_mef(mef_path: Path) -> Prefab:
+ """قراءة MEF → footprint + dimensions + pivot."""
+
+def extract_from_qvm(qvm_path: Path) -> Prefab:
+ """قراءة QVM → footprint + dimensions."""
+
+def extract_all(game_dir: Path, out_path: Path) -> None:
+ """مسح game_dir، استخراج كل Prefabs، كتابة prefabs_ig2.json."""
+```
+
+المخرج:
+
+```json
+{
+ "prefabs": [
+ {
+ "id": "400_01_1",
+ "source_file": "location1/400_01_1.mef",
+ "footprint": [[0,0],[1250,0],[1250,800],[0,800]],
+ "dimensions": {"width": 1250, "depth": 800, "height": 620},
+ "pivot": [0, 0, 0],
+ "rotation_default": 0.0,
+ "category": "building_residential",
+ "texture": "400_01_1.tga",
+ "source_units": "raw_igi2"
+ }
+ ]
+}
+```
+
+ملاحظة حرجة:
+
+· الأبعاد بوحدات اللعبة الخام (source_units: "raw_igi2").
+· إن لم تتوفر ملفات اللعبة: الأداة جاهزة، تُرجع قائمة فارغة، وتُوثَّق الحاجة.
+· لا تخترع أبعاد Prefabs.
+
+---
+
+القسم العاشر: واجهة المستخدم
+
+10.1 ui/map_editor.py
+
+المسؤولية: واجهة تفاعلية.
+
+المكونات
+
+1. خريطة تفاعلية (Leaflet / Mapbox GL JS):
+ · عرض خريطة OSM.
+ · رسم Bounding Box.
+ · عرض المباني كـ Polygons.
+ · النقر على مبنى → عرض بياناته.
+2. لوحة تحكم:
+ · إعدادات المقياس، الجودة، الخامات.
+ · زر "استكشاف" → "تحليل" → "توليد" → "تصدير".
+ · شريط تقدم لكل مرحلة.
+3. معاينة ثلاثية الأبعاد (Three.js):
+ · عرض المشهد أثناء البناء.
+ · اختياري: إن لم تتوفر أدوات، 2D preview فقط.
+
+التنفيذ:
+
+· Web-based: HTML + JS (Leaflet + Three.js) + Python backend (Flask/FastAPI).
+· Desktop: PyQt + QWebEngine.
+· اختر: Web-based (أبسط، يعمل في أي بيئة).
+
+المخرج: map_editor.html + server.py (Flask).
+
+---
+
+القسم الحادي عشر: الاختبارات
+
+11.1 tests/fixtures/
+
+ملفات وهمية للاختبار:
+
+· sample_bbox.json: bbox ملعب كرة قدم.
+· sample_osm_buildings.geojson: 3 مبانٍ.
+· sample_dem.tif: DEM صغير.
+· sample_prefabs.json: 5 Prefabs وهمية.
+· sample_scene.json: SceneDescription كامل.
+
+11.2 tests/test_fetcher.py
+
+· test_fetch_osm_mock: mock Overpass API → تحقق من GeoJSON.
+· test_fetch_dem_mock: mock SRTM → تحقق من الملف.
+· test_cache: تشغيل مرتين → التحقق من عدم إعادة الجلب.
+
+11.3 tests/test_analysis.py
+
+· test_classify_building: tags → فئة صحيحة.
+· test_estimate_height_levels: building:levels=3 → 9م.
+· test_estimate_height_dem: DEM → ارتفاع صحيح.
+· test_terrain_analyzer: DEM → Heightmap + Slope.
+· test_building_detector_osm_only: بدون YOLO → OSM فقط.
+
+11.4 tests/test_projection.py
+
+· test_wgs84_to_utm: lat/lng → UTM صحيح.
+· test_project_scene: scene → game_scene بوحدات اللعبة.
+· test_terrain_units: DEM → THM raw (÷4096).
+· test_polygon_simplify: مضلع معقد → مبسط.
+
+11.5 tests/test_generation.py
+
+· test_generate_building: مربع 10×10 → Mesh صحيح.
+· test_generate_building_lod: LOD 0,1,2 → عدد وجوه متناقص.
+· test_generate_road: خط 100م → Ribbon بعرض 6م.
+· test_generate_tree: نقطة → شجرة.
+· test_match_prefab: مضلع L → Prefab مناسب.
+· test_ombb: مضلع L → OMBB صحيح.
+
+11.6 tests/test_assembly.py
+
+· test_check_overlaps: مضلعان متداخلان → خطأ.
+· test_resolve_overlaps_remove: حذف المتداخل.
+· test_assemble_scene: تجميع كامل.
+
+11.7 tests/test_lighting.py
+
+· test_sun_direction: lat/lng + وقت → اتجاه صحيح.
+· test_bake_lightmap: مشهد بسيط → Lightmap.
+
+11.8 tests/test_export.py
+
+· test_write_thm: terrain → THM صحيح (تحقق من الترويسة).
+· test_build_mef: Mesh → MEF صحيح.
+· test_build_qsc: scene → QSC صحيح.
+· test_export_level: تصدير كامل → ملفات موجودة.
+· test_minimap: scene → صورة Minimap.
+· test_map_validator: خريطة بها خطأ → تقرير.
+
+11.9 tests/test_prefab_extractor.py
+
+· test_extract_mef: MEF وهمي → Prefab صحيح.
+· test_extract_all: مجلد وهمي → prefabs_ig2.json.
+
+11.10 tests/test_pipeline_e2e.py (اختبار التكامل)
+
+· test_full_pipeline: bbox ملعب → كل الملفات المُصدَّرة.
+· هذا الاختبار هو الحقيقة الوحيدة.
+
+11.11 tests/test_cli.py
+
+· test_cli_build: python -m converter build --bbox ... → يعمل.
+
+---
+
+القسم الثاني عشر: التوثيق
+
+12.1 docs/ARCHITECTURE.md
+
+· البنية السبع طبقات.
+· مخطط تدفق البيانات.
+· شرح كل طبقة ومخرجاتها.
+· الثوابت الحرجة.
+
+12.2 docs/FORMATS.md
+
+· تحديث بكل ما اكتُشف.
+· التعارضات (مثل level*.dat).
+· لا اختراع.
+
+12.3 docs/PROJECT5.md (جديد)
+
+· شرح المشروع الخامس بالكامل.
+· الطبقات، الملفات، الواجهات.
+· ما هو منفذ، ما هو مؤجل، ما يحتاج عينة.
+
+12.4 README.md
+
+· أوامر التشغيل.
+· القيود الحالية.
+· ما يحتاج ملفات اللعبة الأصلية.
+
+12.5 CHANGELOG.md
+
+· سجل كل تغيير مع سببه.
+· ما لم يُختبر في البيئة.
+
+---
+
+القسم الثالث عشر: الأولويات التنفيذية (ترتيب البناء)
+
+المرحلة 1: الأساسات (أول 20% من الوقت)
+
+1. config.py — الثوابت.
+2. geom.py — أدوات هندسية مشتركة.
+3. gis/fetcher.py — الاستكشاف (مع mock في الاختبارات).
+4. gis/projection.py — التحويل الهندسي.
+5. tests/fixtures/ — ملفات وهمية.
+
+المرحلة 2: التحليل (20%)
+
+6. analysis/osm_classifier.py.
+7. analysis/height_estimator.py.
+8. analysis/terrain_analyzer.py.
+9. analysis/building_detector.py.
+10. tests/test_analysis.py.
+
+المرحلة 3: التوليد (20%)
+
+11. generation/building_generator.py.
+12. generation/road_generator.py.
+13. generation/tree_generator.py.
+14. generation/water_generator.py.
+15. generation/props_generator.py.
+16. generation/navmesh_generator.py.
+17. generation/asset_matcher.py.
+18. tests/test_generation.py.
+
+المرحلة 4: التجميع والإضاءة (10%)
+
+19. assembly.py.
+20. lighting.py.
+21. tests/test_assembly.py.
+22. tests/test_lighting.py.
+
+المرحلة 5: التصدير (20%)
+
+23. export/thm_writer.py.
+24. export/qsc_writer.py (حرج).
+25. export/igi2_exporter.py.
+26. export/minimap_generator.py.
+27. export/map_validator.py.
+28. export/level_dat.py (تحديث).
+29. tests/test_export.py.
+
+المرحلة 6: الأدوات والواجهة (10%)
+
+30. tools/prefab_extractor.py.
+31. ui/map_editor.py.
+32. cli.py.
+33. pipeline.py.
+34. tests/test_cli.py.
+35. tests/test_pipeline_e2e.py.
+
+المرحلة 7: التوثيق والحزمة (نهائي)
+
+36. تحديث docs/.
+37. تحديث README.md.
+38. تحديث CHANGELOG.md.
+39. حزمة IGI2Suite_v5.zip.
+40. التحقق النهائي.
+
+---
+
+القسم الرابع عشر: قواعد الالتزام الصارمة
+
+14.1 الصدق المطلق
+
+· لا "تم" إلا بعد الاختبار.
+· لا "يعمل" إلا بعد رؤية المخرج.
+· إذا لم تستطع اختبار شيء: "لم أختبره، السبب كذا".
+
+14.2 عدم الاختراع
+
+· لا قيم مخترعة (مقياس، وحدات).
+· لا صيغ مخترعة (.forest، objects.qsc).
+· لا أبعاد Prefabs مخترعة.
+· كل قيمة: مصدرها موثق أو موسومة "مؤقتة".
+
+14.3 استلهم منهم واستفد 
+
+· igipy: .
+· project-igi-converter: 
+· اكتب من صياغتك + إشارة مرجعية.
+
+14.4 الشفافية
+
+· كل تعارض توثيقه.
+· كل قيد تذكره.
+· كل فجوة تعترف بها.
+
+14.5 الثوابت المؤكدة (لا تمسها)
+
+· IGI2_THM_RAW_PER_METER = 4096.0 (مؤكد).
+· IGI2_TERRAIN_SCALE = 0.01 (مؤكد).
+· ترويسة THM: "<f7IIIf2I" (52 بايت) (مؤكد).
+· حمولة THM: float32 (مؤكد).
+
+14.6 الثوابت المؤقتة (تحتاج معايرة)
+
+· IGI2_UNITS_PER_METER = 100.0 (افتراضي، يحتاج معايرة).
+· DEFAULT_TREE_DENSITY = 0.3 (افتراضي).
+· DEFAULT_SUN_TIME = "12:00" (افتراضي).
+
+---
+
+القسم الخامس عشر: المخرج النهائي
+
+15.1 الملفات
+
+· كل الملفات المذكورة في القسم 1.3.
+· اختبارات في tests/.
+· fixtures في tests/fixtures/.
+· توثيق في docs/.
+
+15.2 الحزمة
+
+IGI2Suite_v5.zip تحتوي على:
+
+· كل الملفات.
+· README.md محدث.
+· CHANGELOG.md محدث.
+· docs/FORMATS.md محدث.
+· docs/ARCHITECTURE.md محدث.
+· docs/PROJECT5.md جديد.
+
+15.3 التقرير النهائي
+
+· ما أُنجز فعلاً.
+· ما اختُبر فعلاً.
+· ما لم يُختبر ولماذا.
+· ما يحتاج ملفات اللعبة الأصلية.
+· ما يحتاج معايرة تجريبية.
+· التعارضات المكتشفة.
+
+---
+
+القسم السادس عشر: ملاحظات تنفيذية حاسمة
+
+16.1 objects.qsc — الأكثر حرجاً
+
+· بدون QSC، لا يمكن للعبة تحميل أي مرحلة.
+· إن كانت الصيغة معروفة من docs/FORMATS.md: تنفيذ كامل.
+· إن لم تكن: كتابة QSC بصيغة "خام" + parse_qsc + توثيق صريح.
+· لا تخترع صيغة QSC.
+
+16.2 IGI2_UNITS_PER_METER
+
+· القيمة 100 افتراضية.
+· يجب معايرتها تجريبياً: قياس مبنى معروف في اللعبة (مثل ملعب 105×68م) ومقارنته بالأبعاد الحقيقية.
+· اكتب اختباراً يوضح كيف تُعاير.
+
+16.3 .forest
+
+· تحقق أولاً: هل هي صيغة حقيقية؟
+· ابحث في docs/FORMATS.md، في ملفات اللعبة (إن توفرت)، في igipy.
+· إن لم تكن حقيقية: وثّق ذلك ولا تنفذها.
+· إن كانت حقيقية: نفّذ محلل/كاتب.
+
+16.4 YOLO / Mask R-CNN
+
+· إن لم تتوفر أوزان مدربة: الكود يعمل بـ OSM فقط.
+· وثّق أن YOLO يتطلب ultralytics + أوزان.
+· لا تخترع أوزان.
+
+16.5 Street View
+
+· إن لم تتوفر صور: الكود يعمل بدونها.
+· وثّق أن Street View يتطلب IGI2_GOOGLE_API_KEY.
+
+16.6 اختبار التكامل
+
+· هذا هو الاختبار الحقيقي الوحيد.
+· اختر منطقة صغيرة (ملعب كرة قدم).
+· GeoJSON → استكشاف → تحليل → تحويل → توليد → تجميع → إضاءة → تصدير → تحميل في اللعبة.
+· إن لم تستطع التحميل في اللعبة: وثّق ذلك، واذكر السبب (ملفات اللعبة غير متوفرة، صيغة QSC غير مؤكدة، إلخ).
+
+16.7 الترتيب
+
+· ابدأ بالأساسات (المرحلة 1).
+· ثم التحليل (2).
+· ثم التوليد (3).
+· ثم التجميع (4).
+· ثم التصدير (5).
+· ثم الأدوات (6).
+· ثم التوثيق (7).
+· لا تقفز.
+
+16.8 الوقت
+
+· جلسة واحدة مكثفة.
+· لا تأجيل.
+· لا تلخيص.
+· لا اختصار.
+· كل شيء يُبنى الآن.
+
+---
+
+القسم السابع عشر: البدء
+
+ابدأ الآن بالمرحلة 1: الأساسات.
+
+1. افتح IGI2Suite_v4.zip.
+2. افحص الملفات الموجودة (المهمة 0).
+3. ابنِ config.py.
+4. ابنِ geom.py.
+5. ابنِ gis/fetcher.py.
+6. ابنِ gis/projection.py.
+7. ابنِ tests/fixtures/.
+8. شغّل الاختبارات.
+9. انتقل للمرحلة 2.
+
+كل شيء موجود. كل شيء يُبنى. جلسة واحدة. لا تأجيل. لا تلخيص.
+ وارفقت لك احد خرائط اللعبه بملفاتها اذا احتجت وسارفق لك بع الحزم المفيده الاخرى 
+ابدأ.
+ملاحظة أخيرة
+
+المشروع طموح جدا .
